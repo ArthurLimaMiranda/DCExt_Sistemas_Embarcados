@@ -21,7 +21,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
+#include <stdbool.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,7 +33,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define TABLE_BUF_SIZE 256
+#define MAX_BLINK 5
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -40,23 +43,52 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
+DMA_HandleTypeDef hdma_usart1_tx;
+DMA_HandleTypeDef hdma_usart1_rx;
+DMA_HandleTypeDef hdma_usart2_rx;
+DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
-uint32_t freq = 1;
+volatile bool button_pressed = false;
+volatile bool busy = false;
+
+/* recepção */
+volatile uint8_t rx_byte = 0;
+volatile bool expecting_table = false;
+volatile uint8_t blink_counter = 0;
+
+volatile uint8_t table_buf[TABLE_BUF_SIZE];
+volatile uint16_t table_idx = 0;
+volatile bool table_ready = false;
+volatile uint32_t last_rx_tick = 0;
+const uint32_t table_rx_timeout = 40;
+
+/* blink state */
+uint8_t blink_done_count = 0;
+uint8_t blink_phase = 0;
+uint32_t last_toggle = 0;
+const uint32_t on_time = 200;
+const uint32_t off_time = 200;
+
+/* debounce */
+const uint32_t debounce_delay = 200;
+volatile uint32_t last_interrupt_time = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
 /* USER CODE END 0 */
 
 /**
@@ -88,30 +120,85 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_USART2_UART_Init();
+  MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-
+  HAL_UART_Transmit(&huart2, (uint8_t *)"USART2 OK\r\n", 11, 100);
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  void software_pwm(uint16_t frequency, uint8_t duty_cycle)
-    {
-  	  uint32_t period_ms = 1000 / frequency;
-  	  uint32_t on_time = (period_ms * duty_cycle) / 100;
-  	  uint32_t off_time = period_ms - on_time;
-  	  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_SET);
-  	  HAL_Delay(on_time);
-  	  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_RESET);
-  	  HAL_Delay(off_time);
-    }
-    while (1)
-    {
-  	  software_pwm(freq, 50);
-      /* USER CODE END WHILE */
+  HAL_UART_Receive_IT(&huart1, (uint8_t *)&rx_byte, 1);
+  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_RESET);
 
-      /* USER CODE BEGIN 3 */
-    }
+  while(1) {
+
+	  if (button_pressed) {
+		  button_pressed = false;
+		  if (!busy) {
+			  uint8_t cmd = 0x5A;
+			  HAL_UART_Transmit_IT(&huart1, &cmd, 1);
+		  }
+	  }
+
+	  if (expecting_table && table_idx > 0) {
+		  if (HAL_GetTick() - last_rx_tick >= table_rx_timeout) {
+			  table_buf[table_idx] = '\0';
+			  expecting_table = false;
+		  }
+	  }
+
+	  if (table_ready) {
+		  table_ready = false;
+		  char out[80];
+		  int n = snprintf(out, sizeof(out), "Número de eventos = %u\r\n", (unsigned)blink_counter);
+		  if (n > 0) {
+			  HAL_UART_Transmit(&huart2, (uint8_t *)out, (uint16_t)strlen(out), HAL_MAX_DELAY);
+		  }
+		  if (table_idx > 0) {
+			  table_buf[table_idx] = '\0';
+			  HAL_UART_Transmit(&huart2, (uint8_t *)table_buf, table_idx, HAL_MAX_DELAY);
+		  } else {
+			  const char *empty = "Tabela vazia\r\n";
+			  HAL_UART_Transmit(&huart2, (uint8_t *)empty, (uint16_t)strlen(empty), HAL_MAX_DELAY);
+		  }
+		  table_idx = 0;
+		  expecting_table = false;
+	  }
+
+	  if (blink_phase == 0 && busy && blink_counter >= 0) {
+		  blink_phase = 1;
+		  blink_done_count = 0;
+		  last_toggle = HAL_GetTick();
+		  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_SET);
+	  }
+	  if (blink_phase == 1) {
+		  if (HAL_GetTick() - last_toggle >= on_time) {
+			  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_RESET);
+			  last_toggle = HAL_GetTick();
+			  blink_phase = 2;
+		  }
+	  } else if (blink_phase == 2) {
+		  if (HAL_GetTick() - last_toggle >= off_time) {
+			  blink_done_count++;
+			  if (blink_done_count >= blink_counter) {
+				  blink_phase = 0;
+				  busy = false;
+				  blink_counter = 0;
+				  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_RESET);
+			  } else {
+				  HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_SET);
+				  last_toggle = HAL_GetTick();
+				  blink_phase = 1;
+			  }
+		  }
+	  }
+
+/* USER CODE END WHILE */
+
+/* USER CODE BEGIN 3 */
+}
   /* USER CODE END 3 */
 }
 
@@ -165,6 +252,41 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART1_Init 0 */
+
+  /* USER CODE END USART1_Init 0 */
+
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 115200;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
+
+  /* USER CODE END USART1_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -194,8 +316,32 @@ static void MX_USART2_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART2_Init 2 */
-
   /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Channel4_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel4_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel4_IRQn);
+  /* DMA1_Channel5_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
+  /* DMA1_Channel6_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel6_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel6_IRQn);
+  /* DMA1_Channel7_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel7_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel7_IRQn);
 
 }
 
@@ -230,7 +376,7 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pin = LD2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
@@ -243,16 +389,42 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-{
-	  if(GPIO_Pin == GPIO_PIN_13) {
-		  freq*=10;
-		  if(freq>=1000){
-			  freq=1;
-		  }
-	  } else {
-		  __NOP();
-	  }
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
+	if (GPIO_Pin == GPIO_PIN_13) {
+		uint32_t now = HAL_GetTick();
+        if (now - last_interrupt_time >= debounce_delay) {
+            if (!busy) {
+                button_pressed = true;
+            }
+        }
+        last_interrupt_time = now;
+    }
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
+    if (huart->Instance == USART1) {
+        uint8_t b = (uint8_t)rx_byte;
+        if (!expecting_table) {
+            if (b > MAX_BLINK) b = MAX_BLINK;
+            blink_counter = b;
+            expecting_table = true;
+            table_idx = 0;
+            table_ready = false;
+            last_rx_tick = HAL_GetTick();
+            busy = true;
+        } else {
+            if (table_idx < (TABLE_BUF_SIZE - 1)) {
+                table_buf[table_idx++] = b;
+                last_rx_tick = HAL_GetTick();
+            } else {
+
+                table_buf[table_idx] = '\0';
+                table_ready = true;
+                expecting_table = false;
+            }
+        }
+        HAL_UART_Receive_IT(&huart1, (uint8_t *)&rx_byte, 1);
+    }
 }
 /* USER CODE END 4 */
 
