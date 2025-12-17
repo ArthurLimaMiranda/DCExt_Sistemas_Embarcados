@@ -21,10 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdio.h>
-#include <stdbool.h>
+#include <math.h>
 #include <string.h>
-#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -38,7 +36,9 @@ typedef struct {
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define PCF8591_ADDRESS 0x48 << 1
+#define PCF8591_ADDRESS (0x48 << 1)
+#define SINE_SAMPLES 64
+#define DAC_AMPLITUDE_MAX 255U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -47,29 +47,57 @@ typedef struct {
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+DAC_HandleTypeDef hdac1;
+
 I2C_HandleTypeDef hi2c1;
+DMA_HandleTypeDef hdma_i2c1_rx;
+DMA_HandleTypeDef hdma_i2c1_tx;
 
 UART_HandleTypeDef huart2;
-UART_HandleTypeDef huart3;
 
 /* USER CODE BEGIN PV */
 volatile uint8_t rx_byte = 0;
 volatile char rx_buffer[64];
 volatile uint8_t rx_index = 0;
-volatile uint8_t status = 0;
+volatile uint8_t status = 1;
 volatile uint8_t i2c_tx_complete = 0;
 volatile uint8_t i2c_rx_complete = 0;
 uint8_t analog_data[2];
 uint8_t dac_data[2];
 pcf8591_request_t current_request;
+
+volatile uint8_t latest_ldr = 0;
+volatile uint8_t latest_pot = 0;
+volatile uint8_t adc_updated_ldr = 0;
+volatile uint8_t i2c_busy = 0;
+
+/* DAC waveform */
+uint8_t sine_table[SINE_SAMPLES];
+
+uint32_t last_button_tick = 0;
+const uint32_t BUTTON_DEBOUNCE_MS = 200;
+
+uint8_t next_i2c_channel = 0;
+uint32_t last_i2c_read_ms = 0;
+
+/* DAC sample control */
+uint32_t last_dac_sample_ms = 0;
+const uint32_t DAC_SAMPLE_INTERVAL_MS = 2;
+uint32_t dac_sample_index = 0;
+uint8_t current_dac_amplitude = 0;
+
+/* Status update */
+uint32_t last_status_update = 0;
+const uint32_t STATUS_UPDATE_INTERVAL_MS = 1000;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_I2C1_Init(void);
-static void MX_USART3_UART_Init(void);
+static void MX_DAC1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -79,21 +107,64 @@ static void MX_USART3_UART_Init(void);
 void PCF8591_ReadAsync(uint8_t channel, void (*callback)(uint8_t, uint8_t)) {
     current_request.channel = channel;
     current_request.complete_callback = callback;
-
+    i2c_busy = 1;
     uint8_t config_byte = 0x40 | (channel & 0x03);
-    HAL_I2C_Master_Transmit_IT(&hi2c1, PCF8591_ADDRESS, &config_byte, 1);
+
+    HAL_StatusTypeDef status = HAL_I2C_Master_Transmit_DMA(&hi2c1, PCF8591_ADDRESS, &config_byte, 1);
+
+    if (status != HAL_OK) {
+        char msg[32];
+        int n = snprintf(msg, sizeof(msg), "I2C TX DMA Error: %d\r\n", status);
+        HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
+        i2c_busy = 0;
+    }
 }
 
-void on_adc_complete(uint8_t channel, uint8_t value) {
-    char msg[64];
-    int n = snprintf(msg, sizeof(msg), "Channel %d: %u\r\n", channel, value);
-    HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
+void adc_store_callback(uint8_t channel, uint8_t value) {
+    if (channel == 0) {
+        latest_ldr = value;
+        adc_updated_ldr = 1;
+    } else if (channel == 3) {
+        latest_pot = value;
+    }
 }
 
-void PCF8591_WriteDAC_IT(uint8_t value) {
-    dac_data[0] = 0x40;
-    dac_data[1] = value;
-    HAL_I2C_Master_Transmit_IT(&hi2c1, PCF8591_ADDRESS, dac_data, 2);
+void send_status_update(void) {
+    uint32_t now = HAL_GetTick();
+
+    if (now - last_status_update >= STATUS_UPDATE_INTERVAL_MS) {
+        last_status_update = now;
+
+        char msg[64];
+        int n = snprintf(msg, sizeof(msg),
+                         "M%d | LDR: %u | POT: %u | DAC: %u | Busy: %d\r\n",
+                         status, latest_ldr, latest_pot, current_dac_amplitude, i2c_busy);
+        HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
+    }
+}
+
+void generate_sine_table(uint8_t amplitude) {
+
+    for (int i = 0; i < SINE_SAMPLES; ++i) {
+        double t = (double)i / (double)SINE_SAMPLES;
+        double s = sin(2.0 * M_PI * t);
+        double half_amp = ((double)amplitude) / 2.0;
+        double center = 127.0;
+        double v = center + s * half_amp;
+        if (v < 0.0) v = 0.0;
+        if (v > 255.0) v = 255.0;
+        sine_table[i] = (uint8_t)(v + 0.5);
+    }
+}
+
+void start_dac_output(void) {
+    HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
+    dac_sample_index = 0;
+    last_dac_sample_ms = HAL_GetTick();
+}
+
+void stop_dac_output(void) {
+    HAL_DAC_Stop(&hdac1, DAC_CHANNEL_1);
 }
 /* USER CODE END 0 */
 
@@ -105,7 +176,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+	generate_sine_table(0);
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -126,61 +197,99 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_USART2_UART_Init();
   MX_I2C1_Init();
-  MX_USART3_UART_Init();
+  MX_DAC1_Init();
   /* USER CODE BEGIN 2 */
+
+  HAL_UART_Receive_IT(&huart2, (uint8_t *)&rx_byte, 1);
+
+  /* Link DMA to I2C */
+  __HAL_LINKDMA(&hi2c1, hdmarx, hdma_i2c1_rx);
+  __HAL_LINKDMA(&hi2c1, hdmatx, hdma_i2c1_tx);
+
+  /* start DAC idle */
+  HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
+  HAL_DAC_Stop(&hdac1, DAC_CHANNEL_1);
+
+  char msg[] = "Sistema iniciado com I2C DMA\r\n";
+  HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, strlen(msg));
 
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  HAL_UART_Receive_IT(&huart2, (uint8_t *)&rx_byte, 1);
-
-  char buffer[64];
-  int n = snprintf(buffer, sizeof(buffer), "DESGRAÇA\r\n");
-  HAL_UART_Transmit_IT(&huart2, (uint8_t*)buffer, n);
+  uint32_t pwm_cycle_start = HAL_GetTick();
+  const uint32_t pwm_period_ms = 20;
 
   while (1)
   {
-      if (status == 1) {
-          status = 0;
+	uint32_t now = HAL_GetTick();
 
-          char local[64];
-          __disable_irq();
-          strncpy(local, (char*)rx_buffer, sizeof(local) - 1);
-          __enable_irq();
+	send_status_update();
 
-          local[sizeof(local)-1] = '\0';
+	if ((now - last_i2c_read_ms) >= 100U && !i2c_busy) {
+		last_i2c_read_ms = now;
+		if (next_i2c_channel == 0) {
+			next_i2c_channel = 3;
+			PCF8591_ReadAsync(0, adc_store_callback);
+		} else {
+			next_i2c_channel = 0;
+			PCF8591_ReadAsync(3, adc_store_callback);
+		}
+	}
 
-          if (strcmp(local, "Read_AIN0") == 0) {
-              PCF8591_ReadAsync(0, on_adc_complete);
-          }
-          else if (strcmp(local, "Read_AIN1") == 0) {
-              PCF8591_ReadAsync(1, on_adc_complete);
-          }
-          else if (strcmp(local, "Read_AIN3") == 0) {
-              PCF8591_ReadAsync(3, on_adc_complete);
-          }
-          else if (strncmp(local, "Write_", 6) == 0) {
-              int value = atoi(&local[6]);
-              if (value >= 0 && value <= 255) {
-                  PCF8591_WriteDAC_IT((uint8_t)value);
-              } else {
-                  char msg[64];
-                  int n = snprintf(msg, sizeof(msg), "Invalid DAC value: %s\r\n", &local[6]);
-                  HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
-              }
-          }
-          else {
-              char msg[64];
-              int n = snprintf(msg, sizeof(msg), "CMD:%s\r\n", local);
-              HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
-          }
-      }
 
-	  HAL_Delay(500);
+	if (adc_updated_ldr) {
+		adc_updated_ldr = 0;
 
+		uint8_t amp = (uint8_t)(( (uint32_t)latest_ldr * (uint32_t)DAC_AMPLITUDE_MAX) / 255U);
+		current_dac_amplitude = amp;
+		generate_sine_table(current_dac_amplitude);
+	}
+
+	if (status == 1 || status == 3) {
+
+		uint32_t on_time = (pwm_period_ms * (uint32_t)latest_pot) / 255U;
+		if ((now - pwm_cycle_start) >= pwm_period_ms) {
+			pwm_cycle_start = now;
+		}
+		if ((now - pwm_cycle_start) < on_time) {
+			HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_SET);
+		} else {
+			HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_RESET);
+		}
+	} else {
+
+		HAL_GPIO_WritePin(GPIOA, LD2_Pin, GPIO_PIN_RESET);
+	}
+
+	if (status == 2 || status == 3) {
+		static uint8_t dac_running = 0;
+		if (!dac_running) {
+			start_dac_output();
+			dac_running = 1;
+		}
+
+		if ((now - last_dac_sample_ms) >= DAC_SAMPLE_INTERVAL_MS) {
+			last_dac_sample_ms = now;
+			uint8_t v = sine_table[dac_sample_index];
+
+			HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_8B_R, (uint32_t)v);
+			dac_sample_index++;
+			if (dac_sample_index >= SINE_SAMPLES) dac_sample_index = 0;
+		}
+	} else {
+
+		static uint8_t dac_running = 0;
+		if (dac_running) {
+			stop_dac_output();
+			dac_running = 0;
+		}
+	}
+
+	HAL_Delay(1);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -235,6 +344,49 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief DAC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_DAC1_Init(void)
+{
+
+  /* USER CODE BEGIN DAC1_Init 0 */
+
+  /* USER CODE END DAC1_Init 0 */
+
+  DAC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN DAC1_Init 1 */
+
+  /* USER CODE END DAC1_Init 1 */
+
+  /** DAC Initialization
+  */
+  hdac1.Instance = DAC1;
+  if (HAL_DAC_Init(&hdac1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** DAC channel OUT1 config
+  */
+  sConfig.DAC_SampleAndHold = DAC_SAMPLEANDHOLD_DISABLE;
+  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
+  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
+  sConfig.DAC_ConnectOnChipPeripheral = DAC_CHIPCONNECT_ENABLE;
+  sConfig.DAC_UserTrimming = DAC_TRIMMING_FACTORY;
+  if (HAL_DAC_ConfigChannel(&hdac1, &sConfig, DAC_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN DAC1_Init 2 */
+
+  /* USER CODE END DAC1_Init 2 */
+
 }
 
 /**
@@ -321,37 +473,21 @@ static void MX_USART2_UART_Init(void)
 }
 
 /**
-  * @brief USART3 Initialization Function
-  * @param None
-  * @retval None
+  * Enable DMA controller clock
   */
-static void MX_USART3_UART_Init(void)
+static void MX_DMA_Init(void)
 {
 
-  /* USER CODE BEGIN USART3_Init 0 */
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
 
-  /* USER CODE END USART3_Init 0 */
-
-  /* USER CODE BEGIN USART3_Init 1 */
-
-  /* USER CODE END USART3_Init 1 */
-  huart3.Instance = USART3;
-  huart3.Init.BaudRate = 115200;
-  huart3.Init.WordLength = UART_WORDLENGTH_8B;
-  huart3.Init.StopBits = UART_STOPBITS_1;
-  huart3.Init.Parity = UART_PARITY_NONE;
-  huart3.Init.Mode = UART_MODE_TX_RX;
-  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
-  huart3.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
-  huart3.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
-  if (HAL_UART_Init(&huart3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USART3_Init 2 */
-
-  /* USER CODE END USART3_Init 2 */
+  /* DMA interrupt init */
+  /* DMA1_Channel6_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel6_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel6_IRQn);
+  /* DMA1_Channel7_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel7_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel7_IRQn);
 
 }
 
@@ -389,44 +525,66 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-    if (huart->Instance == USART2) {
-        if (rx_byte != '\r' && rx_byte != '\n' && rx_index < sizeof(rx_buffer)-1) {
-            rx_buffer[rx_index++] = (char)rx_byte;
-        } else {
-            rx_buffer[rx_index] = '\0';
-            rx_index = 0;
-            status = 1;
+    if (GPIO_Pin == GPIO_PIN_13) {
+        uint32_t now = HAL_GetTick();
+        if ((now - last_button_tick) > BUTTON_DEBOUNCE_MS) {
+            last_button_tick = now;
+            status = (status % 3) + 1;
+            char msg[32];
+            int n = snprintf(msg, sizeof(msg), "Mode changed to %u\r\n", status);
+            HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
         }
-        HAL_UART_Receive_IT(&huart2, (uint8_t *)&rx_byte, 1);
     }
 }
 
 void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *hi2c) {
     if (hi2c == &hi2c1 && current_request.complete_callback != NULL) {
-        HAL_I2C_Master_Receive_IT(&hi2c1, PCF8591_ADDRESS, current_request.data, 2);
-    }
-    else if (hi2c == &hi2c1 && current_request.complete_callback == NULL) {
-        char msg[32];
-        int n = snprintf(msg, sizeof(msg), "DAC write done\r\n");
-        HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
+
+        HAL_StatusTypeDef status = HAL_I2C_Master_Receive_DMA(&hi2c1, PCF8591_ADDRESS, current_request.data, 2);
+
+        if (status != HAL_OK) {
+            char msg[32];
+            int n = snprintf(msg, sizeof(msg), "I2C RX DMA Start Error: %d\r\n", status);
+            HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
+            i2c_busy = 0;
+        }
     }
 }
 
 void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef *hi2c)
 {
-    if(current_request.complete_callback) {
-        current_request.complete_callback(current_request.channel, current_request.data[1]);
+    if (hi2c == &hi2c1) {
+
+        if (current_request.complete_callback) {
+            current_request.complete_callback(current_request.channel, current_request.data[1]);
+        }
+        i2c_busy = 0;
+    }
+}
+
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
+{
+    if (hi2c == &hi2c1) {
+        char msg[32];
+        int n = snprintf(msg, sizeof(msg), "I2C Error: 0x%08lX\r\n", hi2c->ErrorCode);
+        HAL_UART_Transmit_IT(&huart2, (uint8_t*)msg, n);
+        i2c_busy = 0;
     }
 }
 /* USER CODE END 4 */
+j
 
 /**
   * @brief  This function is executed in case of error occurrence.
